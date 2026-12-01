@@ -20,6 +20,9 @@ jobs:
       CONTAINER_ENVIRONMENT: ${{ vars.CONTAINER_ENVIRONMENT }}
       FRONTEND_APP: ${{ vars.FRONTEND_APP }}
       API_APP: ${{ vars.API_APP }}
+      POSTGRES_SERVER: ${{ vars.POSTGRES_SERVER }}
+      POSTGRES_DATABASE: ${{ vars.POSTGRES_DATABASE }}
+      POSTGRES_USERNAME: ${{ vars.POSTGRES_USERNAME }}
       ACR_SERVER: ${{ vars.ACR_SERVER }}
       RUNTIME_IDENTITY_ID: ${{ vars.RUNTIME_IDENTITY_ID }}
       RUNTIME_CLIENT_ID: ${{ vars.RUNTIME_CLIENT_ID }}
@@ -45,7 +48,6 @@ jobs:
       - name: Deploy API
         env:
           IMAGE_NAME: ${{ env.API_IMAGE }}
-          SQL_CONNECTION_STRING: ${{ secrets.SQL_CONNECTION_STRING }}
         run: python3 scripts/deploy-app.py api
       - name: Check API readiness and capture URL
         id: api_endpoint

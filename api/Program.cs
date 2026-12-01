@@ -1,55 +1,45 @@
-using System.Data.Common;
-using Microsoft.Data.SqlClient;
+using Azure.Core;
+using Azure.Identity;
 using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 
-var configuredConnectionString =
-    builder.Configuration.GetConnectionString("DefaultConnection");
-
-string connectionString;
-string dbHost;
-bool usesSqlServer;
-
-if (!string.IsNullOrWhiteSpace(configuredConnectionString))
+var database = builder.Configuration.GetSection("Database");
+var dbHost = database["Host"]
+    ?? throw new InvalidOperationException("Database:Host is required.");
+var managedIdentityClientId = database["ManagedIdentityClientId"];
+var connectionSettings = new NpgsqlConnectionStringBuilder
 {
-    // Azure provides a SQL Server connection string.
-    var connectionSettings = new SqlConnectionStringBuilder(configuredConnectionString)
-    {
-        Encrypt = true,
-        TrustServerCertificate = false
-    };
-    connectionString = connectionSettings.ConnectionString;
-    dbHost = connectionSettings.DataSource;
-    usesSqlServer = true;
-}
-else
+    Host = dbHost,
+    Port = database.GetValue("Port", 5432),
+    Database = database["Name"] ?? throw new InvalidOperationException("Database:Name is required."),
+    Username = database["Username"] ?? throw new InvalidOperationException("Database:Username is required."),
+    SslMode = string.IsNullOrWhiteSpace(managedIdentityClientId) ? SslMode.Disable : SslMode.VerifyFull
+};
+
+var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionSettings.ConnectionString);
+if (!string.IsNullOrWhiteSpace(managedIdentityClientId))
 {
-    // Local Compose provides separate Database__* settings.
-    var database = builder.Configuration.GetSection("Database");
-    var connectionSettings = new NpgsqlConnectionStringBuilder
-    {
-        Host = database["Host"] ?? throw new InvalidOperationException("Database:Host is required."),
-        Port = database.GetValue("Port", 5432),
-        Database = database["Name"] ?? throw new InvalidOperationException("Database:Name is required."),
-        Username = database["Username"] ?? throw new InvalidOperationException("Database:Username is required."),
-        Password = database["Password"] ?? throw new InvalidOperationException("Database:Password is required.")
-    };
-    connectionString = connectionSettings.ConnectionString;
-    dbHost = connectionSettings.Host;
-    usesSqlServer = false;
+    var credential = new ManagedIdentityCredential(
+        ManagedIdentityId.FromUserAssignedClientId(managedIdentityClientId));
+    builder.Services.AddSingleton<ManagedIdentityCredential>(_ => credential);
+    dataSourceBuilder.UsePeriodicPasswordProvider(
+        async (_, cancellationToken) =>
+        {
+            var token = await credential.GetTokenAsync(
+                new TokenRequestContext(["https://ossrdbms-aad.database.windows.net/.default"]),
+                cancellationToken);
+            return token.Token;
+        },
+        successRefreshInterval: TimeSpan.FromMinutes(50),
+        failureRefreshInterval: TimeSpan.FromSeconds(10));
 }
 
-DbProviderFactory providerFactory = usesSqlServer
-    ? SqlClientFactory.Instance
-    : NpgsqlFactory.Instance;
-var connectionFactory = new DatabaseConnectionFactory(
-    providerFactory,
-    connectionString,
-    dbHost,
-    usesSqlServer);
+var dataSource = dataSourceBuilder.Build();
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => dataSource);
+var connectionFactory = new DatabaseConnectionFactory(dataSource, dbHost);
 builder.Services.AddSingleton(connectionFactory);
 builder.Services.AddScoped<IServiceRecordService>(services =>
     new ServiceRecordService(
@@ -66,9 +56,8 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
 }
 
-// Local PostgreSQL is provisioned automatically. Azure SQL schema is installed separately
-// with api/sql/azure-service-records.sql so the runtime login needs no DDL permissions.
-if (!usesSqlServer)
+// In Azure, provision the schema separately so the runtime identity needs no DDL permissions.
+if (string.IsNullOrWhiteSpace(managedIdentityClientId))
 {
     await using var connection = await connectionFactory.OpenConnectionAsync(CancellationToken.None);
     await using var command = connection.CreateCommand();

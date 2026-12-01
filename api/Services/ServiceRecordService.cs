@@ -18,18 +18,12 @@ public sealed class ServiceRecordService(
         {
             await using var connection = await connectionFactory.OpenConnectionAsync(cancellationToken);
             await using var command = connection.CreateCommand();
-            command.CommandText = connectionFactory.UsesSqlServer
-                ? """
-                  INSERT INTO dbo.service_records (service_name, environment, status)
-                  OUTPUT INSERTED.id, INSERTED.service_name, INSERTED.environment,
-                         INSERTED.status, INSERTED.created_at
-                  VALUES (@service_name, @environment, @status);
-                  """
-                : """
-                  INSERT INTO service_records (service_name, environment, status)
-                  VALUES (@service_name, @environment, @status)
-                  RETURNING id, service_name, environment, status, created_at;
-                  """;
+            command.CommandText =
+                """
+                INSERT INTO service_records (service_name, environment, status)
+                VALUES (@service_name, @environment, @status)
+                RETURNING id, service_name, environment, status, created_at;
+                """;
             AddParameter(command, "@service_name", request.ServiceName.Trim(), DbType.String);
             AddParameter(command, "@environment", request.Environment.Trim(), DbType.String);
             AddParameter(command, "@status", request.Status.Trim(), DbType.String);
@@ -72,17 +66,12 @@ public sealed class ServiceRecordService(
     {
         await using var connection = await connectionFactory.OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = connectionFactory.UsesSqlServer
-            ? """
-              SELECT id, service_name, environment, status, created_at
-              FROM dbo.service_records
-              WHERE id = @id;
-              """
-            : """
-              SELECT id, service_name, environment, status, created_at
-              FROM service_records
-              WHERE id = @id;
-              """;
+        command.CommandText =
+            """
+            SELECT id, service_name, environment, status, created_at
+            FROM service_records
+            WHERE id = @id;
+            """;
         AddParameter(command, "@id", id, DbType.Int64);
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

@@ -2,33 +2,65 @@
 
 ## Service status demo
 
-This repository contains two separate .NET 10 applications:
+This repository contains two .NET 10 applications:
 
-- `frontend` serves a small status page on port 8080. Its `/api/health` route forwards the request to the API.
-- `api` returns `{"status":"healthy"}` from `/health` and supports creating database-backed service records at `POST /api/services`.
+- `frontend` serves the status page on port 8080. Its `/api/health` route forwards requests to the API.
+- `api` exposes `/health` and creates/retrieves PostgreSQL-backed service records at `/api/services`.
 
-The frontend uses the `ApiBaseUrl` configuration value. When running the frontend outside Compose, it defaults to `http://localhost:8081`.
+The frontend uses `ApiBaseUrl`. GitHub Actions deploys the API first and then configures the frontend to use its HTTPS URL.
 
-The GitHub Actions deployment builds and deploys the API first, waits for its revision, then gives the API's HTTPS URL to the frontend. The browser talks to the frontend only; the frontend server forwards the health check to the API.
+## Run locally with Docker Compose
 
-## Run the API and PostgreSQL with Docker Compose
-
-Start Docker Desktop, then run these commands from the repository root:
+From the repository root, start Docker Desktop and run:
 
 ```powershell
 docker compose up --build
 ```
 
-The API is available at <http://localhost:8080/health>. PostgreSQL 17 is available on port 5432, and its data is stored in the `pgdata` named volume. Compose waits for PostgreSQL's healthcheck to pass before starting the API.
+The API is available at <http://localhost:8080/health>. PostgreSQL 17 is available on port 5432; Compose waits for its health check and stores data in the `pgdata` named volume. `POST /api/services` creates a record and returns `201 Created`. Set `POSTGRES_PASSWORD` to override the local development password.
 
-The Compose setup includes only the API and PostgreSQL. `POST /api/services` creates records in the local PostgreSQL database and returns `201 Created` with a URL for retrieving the record. Set `POSTGRES_PASSWORD` in the environment to override the local development default.
+Stop with `Ctrl+C`, then run `docker compose down`. The named volume is retained; `docker compose down --volumes` deletes the local database data.
 
-In Azure, the API uses the SQL Server connection string provided as `ConnectionStrings__DefaultConnection`; configure the GitHub `SQL_CONNECTION_STRING` secret with a SQL Server/Azure SQL connection string. Before deploying, connect to the target database in SSMS and run [`api/sql/azure-service-records.sql`](./api/sql/azure-service-records.sql) using an account that can create tables. The API does not create the Azure SQL table during startup, so its runtime login does not need schema permissions. Grant that login `SELECT` and `INSERT` on `dbo.service_records` so the API's GET and POST endpoints work. Local PostgreSQL records are not automatically copied to Azure SQL.
+## Azure PostgreSQL deployment
 
-Stop the containers with `Ctrl+C`, then run:
+The API uses the assigned user-managed identity to acquire a Microsoft Entra access token for Azure Database for PostgreSQL. The connection uses TLS certificate and hostname verification (`VerifyFull`); no database password or connection string is deployed. The API uses the local password-based connection only when running without a managed identity configuration.
+
+Configure these non-secret GitHub Actions variables for the assigned student resources:
+
+- `POSTGRES_SERVER`: PostgreSQL server hostname only, such as `psql-mstc-shared.postgres.database.azure.com`
+- `POSTGRES_DATABASE`: the assigned database name
+- `POSTGRES_USERNAME`: the PostgreSQL Entra role granted to the API identity
+- `RUNTIME_IDENTITY_ID` and `RUNTIME_CLIENT_ID`: resource ID and client ID of the assigned user-managed identity
+- The existing deployment variables for the subscription, resource group, Container Apps environment, registry, and app names
+
+Assign that same user-managed identity to the API Container App. A PostgreSQL administrator must enable Entra authentication, map the identity to the role configured as `POSTGRES_USERNAME`, and run [`api/sql/postgres-service-records.sql`](./api/sql/postgres-service-records.sql) against the assigned database. The script creates the table and grants the API role only the access needed to read and insert service records. Do not configure a database password as an app setting.
+
+## Scoped logical backup and isolated restore
+
+Run these commands from PowerShell in a directory where you want to keep `student_db.dump`. Use the host, database, and username assigned for your account; `-W` prompts for the PostgreSQL tool credential rather than putting it in the command:
 
 ```powershell
-docker compose down
+pg_dump -h psql-mstc-shared.postgres.database.azure.com `
+  -U cdev_f26_sNN_app `
+  -d cdev_f26_sNN `
+  -Fc -O -x -v -W -f student_db.dump
 ```
 
-The named database volume is retained when containers are stopped or removed. To discard the stored database data, run `docker compose down --volumes`.
+Restore only to your own isolated test database, never another student's database:
+
+```powershell
+pg_restore -h psql-mstc-shared.postgres.database.azure.com `
+  -U cdev_f26_sNN_app `
+  -d cdev_f26_sNN_restore_test `
+  -c --if-exists -O -x -1 -v -W student_db.dump
+```
+
+PostgreSQL cannot query a table in a different database using `other_database.service_records` in a `UNION`; each query must connect to its own database. Compare row counts and checksums by running this query once against the live database and once against the restore database, then confirm both results match:
+
+```sql
+SELECT COUNT(*) AS total_rows,
+       md5(COALESCE(string_agg(id::text || service_name, ',' ORDER BY id), '')) AS data_checksum
+FROM service_records;
+```
+
+For example, set `-d cdev_f26_sNN` for the first `psql` call and `-d cdev_f26_sNN_restore_test` for the second. Both connections must use the same assigned server and role. Keep the dump scoped to your assigned database and do not restore outside your isolated test target.
