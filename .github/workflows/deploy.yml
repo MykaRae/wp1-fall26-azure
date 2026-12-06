@@ -54,7 +54,7 @@ jobs:
       ACR_SERVER: ${{ vars.ACR_SERVER }}
       RUNTIME_CLIENT_ID: ${{ vars.RUNTIME_CLIENT_ID }}
       TABLE_SERVICE_URI: ${{ vars.TABLE_SERVICE_URI }}
-      EEG_IMAGE: ${{ vars.ACR_SERVER }}/eeg-telemetryhub:${{ github.sha }}
+      EEG_IMAGE: ${{ vars.ACR_SERVER }}/wp1/s09/eeg-telemetryhub:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
       - name: Check deployment variables
