@@ -1,102 +1,129 @@
-# Reference only: students adapt this into .github/workflows/deploy.yml.
-name: Build and deploy my application
+name: EEG Telemetry Hub
+
 on:
   push:
+    paths:
+      - 'EegTelemetryHub/**'
+      - '.github/workflows/deploy.yml'
+  pull_request:
+    paths:
+      - 'EegTelemetryHub/**'
+      - '.github/workflows/deploy.yml'
   workflow_dispatch:
+
 permissions:
   contents: read
-  id-token: write
+
 concurrency:
-  group: wp1-deploy
+  group: eeg-telemetryhub-deployment
   cancel-in-progress: false
+
 jobs:
-  deploy:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+  test:
+    name: Build and test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
-      CONTAINER_ENVIRONMENT: ${{ vars.CONTAINER_ENVIRONMENT }}
-      FRONTEND_APP: ${{ vars.FRONTEND_APP }}
-      API_APP: ${{ vars.API_APP }}
-      POSTGRES_SERVER: ${{ vars.POSTGRES_SERVER }}
-      POSTGRES_DATABASE: ${{ vars.POSTGRES_DATABASE }}
-      POSTGRES_USERNAME: ${{ vars.POSTGRES_USERNAME }}
-      ACR_SERVER: ${{ vars.ACR_SERVER }}
-      RUNTIME_IDENTITY_ID: ${{ vars.RUNTIME_IDENTITY_ID }}
-      RUNTIME_CLIENT_ID: ${{ vars.RUNTIME_CLIENT_ID }}
-      BLOB_SERVICE_URI: ${{ vars.BLOB_SERVICE_URI }}
-      BLOB_CONTAINER: ${{ vars.BLOB_CONTAINER }}
-      API_IMAGE: ${{ vars.ACR_SERVER }}/${{ vars.IMAGE_PREFIX }}/api:${{ github.sha }}
-      FRONTEND_IMAGE: ${{ vars.ACR_SERVER }}/${{ vars.IMAGE_PREFIX }}/frontend:${{ github.sha }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore
+        run: dotnet restore EegTelemetryHub/EegTelemetryHub.sln
+      - name: Build
+        run: dotnet build EegTelemetryHub/EegTelemetryHub.sln --configuration Release --no-restore
+      - name: Test
+        run: dotnet test EegTelemetryHub/EegTelemetryHub.sln --configuration Release --no-restore
+
+  deploy:
+    name: Deploy EEG Telemetry Hub
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+      API_APP: ${{ vars.API_APP }}
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      ACR_SERVER: ${{ vars.ACR_SERVER }}
+      RUNTIME_CLIENT_ID: ${{ vars.RUNTIME_CLIENT_ID }}
+      TABLE_SERVICE_URI: ${{ vars.TABLE_SERVICE_URI }}
+      EEG_IMAGE: ${{ vars.ACR_SERVER }}/eeg-telemetryhub:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deployment variables
+        shell: bash
+        run: |
+          missing=0
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID RESOURCE_GROUP API_APP ACR_NAME ACR_SERVER RUNTIME_CLIENT_ID TABLE_SERVICE_URI; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required repository variable $name is not configured."
+              missing=1
+            fi
+          done
+          exit "$missing"
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Authenticate to registry
-        env:
-          ACR_NAME: ${{ vars.ACR_NAME }}
+      - name: Authenticate to Azure Container Registry
         run: az acr login --name "$ACR_NAME"
-      - name: Build and push API
+      - name: Build and push EEG image
         run: |
-          docker compose -f compose.yml build api
-          docker compose -f compose.yml push api
-      - name: Deploy API
-        env:
-          IMAGE_NAME: ${{ env.API_IMAGE }}
-        run: python3 scripts/deploy-app.py api
-      - name: Check API readiness and capture URL
-        id: api_endpoint
+          docker build \
+            --file EegTelemetryHub/Dockerfile \
+            --tag "$EEG_IMAGE" \
+            EegTelemetryHub
+          docker push "$EEG_IMAGE"
+      - name: Update the existing API Container App
+        run: |
+          az containerapp update \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$API_APP" \
+            --image "$EEG_IMAGE" \
+            --set-env-vars \
+              "Storage__TableServiceUri=$TABLE_SERVICE_URI" \
+              "AZURE_CLIENT_ID=$RUNTIME_CLIENT_ID" \
+            --output none
+      - name: Wait for the new revision and smoke-test the app
+        shell: bash
         run: |
           for attempt in $(seq 1 60); do
-            state=$(az containerapp show -g "$RESOURCE_GROUP" -n "$API_APP" --query properties.provisioningState -o tsv)
-            latest=$(az containerapp show -g "$RESOURCE_GROUP" -n "$API_APP" --query properties.latestRevisionName -o tsv)
-            ready=$(az containerapp show -g "$RESOURCE_GROUP" -n "$API_APP" --query properties.latestReadyRevisionName -o tsv)
-            echo "API readiness poll $attempt/60: state=$state latest=$latest ready=$ready"
-            if [ "$state" = Failed ]; then
-              echo 'Azure provisioning failed; current revisions:'
-              az containerapp revision list -g "$RESOURCE_GROUP" -n "$API_APP" -o table
+            state=$(az containerapp show --resource-group "$RESOURCE_GROUP" --name "$API_APP" --query properties.provisioningState --output tsv)
+            latest=$(az containerapp show --resource-group "$RESOURCE_GROUP" --name "$API_APP" --query properties.latestRevisionName --output tsv)
+            ready=$(az containerapp show --resource-group "$RESOURCE_GROUP" --name "$API_APP" --query properties.latestReadyRevisionName --output tsv)
+            echo "Revision readiness $attempt/60: state=$state latest=$latest ready=$ready"
+
+            if [[ "$state" == "Failed" ]]; then
+              echo "Container App provisioning failed. Current revisions:"
+              az containerapp revision list --resource-group "$RESOURCE_GROUP" --name "$API_APP" --output table
               exit 1
             fi
-            if [ "$state" = Succeeded ] && [ -n "$latest" ] && [ "$latest" = "$ready" ]; then
-              fqdn=$(az containerapp show -g "$RESOURCE_GROUP" -n "$API_APP" --query properties.configuration.ingress.fqdn -o tsv)
-              if [ -z "$fqdn" ]; then echo 'API ingress URL is missing'; exit 1; fi
-              echo "api_base_url=https://$fqdn" >> "$GITHUB_OUTPUT"
-              echo "Ready revision: $ready"
+
+            if [[ "$state" == "Succeeded" && -n "$latest" && "$latest" == "$ready" ]]; then
+              fqdn=$(az containerapp show --resource-group "$RESOURCE_GROUP" --name "$API_APP" --query properties.configuration.ingress.fqdn --output tsv)
+              if [[ -z "$fqdn" || "$fqdn" == "None" ]]; then
+                echo "::error::Container App ingress URL is unavailable."
+                exit 1
+              fi
+
+              app_url="https://$fqdn"
+              curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 5 --retry-max-time 60 "$app_url/health"
+              curl --fail --silent --show-error "$app_url/" > /dev/null
+              echo "Dashboard and /health are responding at $app_url"
               exit 0
             fi
+
             sleep 10
           done
-          echo "API revision did not become ready within 10 minutes: state=$state latest=$latest ready=$ready"
-          echo 'Current API revisions:'
-          az containerapp revision list -g "$RESOURCE_GROUP" -n "$API_APP" -o table
+
+          echo "::error::The new Container App revision did not become ready within 10 minutes."
+          az containerapp revision list --resource-group "$RESOURCE_GROUP" --name "$API_APP" --output table
           exit 1
-      - name: Build and push frontend
-        run: |
-          docker build --file frontend/Dockerfile --tag "$FRONTEND_IMAGE" frontend
-          docker push "$FRONTEND_IMAGE"
-      - name: Deploy frontend
-        env:
-          IMAGE_NAME: ${{ env.FRONTEND_IMAGE }}
-          API_BASE_URL: ${{ steps.api_endpoint.outputs.api_base_url }}
-        run: python3 scripts/deploy-app.py frontend
-      - name: Check frontend readiness
-        run: |
-          for attempt in $(seq 1 60); do
-            state=$(az containerapp show -g "$RESOURCE_GROUP" -n "$FRONTEND_APP" --query properties.provisioningState -o tsv)
-            latest=$(az containerapp show -g "$RESOURCE_GROUP" -n "$FRONTEND_APP" --query properties.latestRevisionName -o tsv)
-            ready=$(az containerapp show -g "$RESOURCE_GROUP" -n "$FRONTEND_APP" --query properties.latestReadyRevisionName -o tsv)
-            if [ "$state" = Failed ]; then echo 'Azure provisioning failed'; exit 1; fi
-            if [ "$state" = Succeeded ] && [ -n "$latest" ] && [ "$latest" = "$ready" ]; then
-              echo "Ready revision: $ready"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo 'Frontend revision did not become ready; inspect Container Apps logs.'
-          exit 1
-      # Add application-specific HTTP tests and database checks; revision readiness is not functional testing.
