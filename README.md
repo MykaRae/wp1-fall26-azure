@@ -1,5 +1,13 @@
 # wp1-fall26-azure
 
+## Student project deployment: EEG Telemetry Hub
+
+The `EegTelemetryHub` folder contains the educational EEG telemetry app. Its GitHub Actions workflow builds and tests that solution on pushes and pull requests, then deploys it to the existing `wp1-s09-api` Container App after successful checks on the repository's default branch. The app serves both its dashboard and API from one container; the workflow does not deploy the class frontend.
+
+**Deployment impact:** this replaces the class API running in `wp1-s09-api`, so the existing class frontend may no longer work with that API. The workflow updates the app image and only the EEG storage/identity environment variables; it does not replace the Container App's ingress, identity, registry, scaling, or other configuration.
+
+See [`EegTelemetryHub/README.md`](./EegTelemetryHub/README.md) for local setup, storage requirements, deployment variables, and verification steps.
+
 ## Service status demo
 
 This repository contains two .NET 10 applications:
